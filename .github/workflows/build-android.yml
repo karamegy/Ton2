@@ -1,9 +1,19 @@
-name: Build GITI ERP Android App
+name: Build GITI ERP Android App (Signed APK + AAB)
 
 on:
   push:
     branches: [ "main", "master" ]
   workflow_dispatch:
+
+env:
+  # ارفع VERSION_CODE إلى 80021 و VERSION_NAME إلى 8.0.2.1 عند رفع التحديث القادم على Google Play
+  VERSION_CODE: '80020'
+  VERSION_NAME: '8.0.2.0'
+  MIN_SDK: '24'
+  COMPILE_SDK: '36'
+  TARGET_SDK: '36'
+  # الصق بصمة SHA-256 المعتمدة من ملخص البناء لقفل الشهادة ومنع أي تغيير مستقبلي بالخطأ
+  EXPECTED_SHA256: ''
 
 jobs:
   build:
@@ -24,20 +34,59 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Build Android App
+      - name: Build Signed Android App
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 || secrets.KEYSTORE_FILE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
-          # 1. إعداد مجلد الويب وتحديث ملف التكوين
+          set -e
+
+          # 1. التحقق الإلزامي من أسرار التوقيع قبل البدء
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "::error::أحد أسرار التوقيع ناقص في GitHub Secrets (KEYSTORE_BASE64 / KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD)."
+            exit 1
+          fi
+
+          # 2. حفظ نسخة مؤقتة من google-services.json إذا كان لا يزال في المستودع قبل حذف مجلد android
+          rm -f _tmp_gs.json
+          if [ -f "android/app/google-services.json" ]; then
+            echo "::warning::تنبيه أمني: احفظ محتوى android/app/google-services.json في السر GOOGLE_SERVICES_JSON ثم احذف الملف من المستودع."
+            cp android/app/google-services.json _tmp_gs.json
+          elif [ -f "google-services.json" ]; then
+            echo "::warning::تنبيه أمني: احفظ محتوى google-services.json في السر GOOGLE_SERVICES_JSON ثم احذف الملف من المستودع."
+            cp google-services.json _tmp_gs.json
+          fi
+
+          # 3. تجهيز مجلد الويب www بنظافة تامة دون نسخ مجلد android أو أي ملفات حساسة
+          rm -rf www
           mkdir -p www
-          cp -r * www/ 2>/dev/null || true
-          
+          rsync -a \
+            --exclude='.git' \
+            --exclude='.github' \
+            --exclude='android' \
+            --exclude='www' \
+            --exclude='assets' \
+            --exclude='node_modules' \
+            --exclude='package*.json' \
+            --exclude='capacitor.config.json' \
+            --exclude='google-services.json' \
+            --exclude='_tmp_gs.json' \
+            --exclude='*.keystore' \
+            --exclude='*.jks' \
+            --exclude='*.apk' \
+            --exclude='*.aab' \
+            --exclude='*.java' \
+            --exclude='README.md' \
+            ./ www/
+
           node -e '
             const fs = require("fs");
-            let cfg = JSON.parse(fs.readFileSync("capacitor.config.json", "utf8"));
+            let cfg = fs.existsSync("capacitor.config.json")
+              ? JSON.parse(fs.readFileSync("capacitor.config.json", "utf8"))
+              : {};
             cfg.webDir = "www";
             cfg.appId = "io.github.karamegy.Ton2";
             cfg.appName = "GITI ERP";
@@ -50,40 +99,61 @@ jobs:
             fs.writeFileSync("capacitor.config.json", JSON.stringify(cfg, null, 2));
           '
 
-          # 2. تثبيت أدوات الكاباسيتور الأساسية ومكتبات المشاركة والتخزين والأيقونات
-          npm install @capacitor/cli @capacitor/core @capacitor/filesystem @capacitor/share @codetrix-studio/capacitor-google-auth @capacitor/assets --save-dev
+          # 4. تثبيت أدوات Capacitor والمكتبات
+          npm install --legacy-peer-deps \
+            @capacitor/cli \
+            @capacitor/core \
+            @capacitor/android \
+            @capacitor/filesystem \
+            @capacitor/share \
+            @codetrix-studio/capacitor-google-auth \
+            @capacitor/assets \
+            --save-dev
 
-          # 3. إعادة إنشاء منصة أندرويد نظيفة
+          # 5. إعادة إنشاء منصة أندرويد نظيفة وتوحيد SDK
           rm -rf android
           npx cap add android
 
-          # 4. تجهيز الأيقونة وتوليد أحجام mipmap لأندرويد
-          mkdir -p assets
-          cp logo.png assets/icon-only.png 2>/dev/null || cp logo.png assets/icon.png
-          cp logo.png assets/icon.png
-          npx @capacitor/assets generate --android
-
-          # 5. نسخ ملف google-services.json إلى مشروع الأندرويد إذا وجد
-          if [ -f "google-services.json" ]; then
-            cp google-services.json android/app/
+          if [ -f "android/variables.gradle" ]; then
+            sed -i "s/minSdkVersion = .*/minSdkVersion = $MIN_SDK/g" android/variables.gradle
+            sed -i "s/compileSdkVersion = .*/compileSdkVersion = $COMPILE_SDK/g" android/variables.gradle
+            sed -i "s/targetSdkVersion = .*/targetSdkVersion = $TARGET_SDK/g" android/variables.gradle
           fi
 
-          # 6. تجهيز مسارات موفر الملفات والـ AndroidManifest
+          # 6. تجهيز الأيقونة وتوليد أحجام mipmap لأندرويد
+          mkdir -p assets
+          if [ -f "logo.png" ]; then
+            cp logo.png assets/icon-only.png
+            cp logo.png assets/icon.png
+            npx @capacitor/assets generate --android || true
+          fi
+
+          # 7. استعادة google-services.json من Secrets (أو النسخة المؤقتة حتى تنقلها)
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            if [[ "$GOOGLE_SERVICES_JSON" =~ ^[[:space:]]*\{ ]]; then
+              printf '%s' "$GOOGLE_SERVICES_JSON" > android/app/google-services.json
+            else
+              printf '%s' "$GOOGLE_SERVICES_JSON" | tr -d ' \r\n' | base64 -d > android/app/google-services.json
+            fi
+          elif [ -f "_tmp_gs.json" ]; then
+            cp _tmp_gs.json android/app/google-services.json
+          fi
+
+          # 8. تجهيز مسارات موفر الملفات والـ AndroidManifest المتوافق مع AGP 8+ و API 36
           mkdir -p android/app/src/main/res/xml/
-          cat << 'EOF' > android/app/src/main/res/xml/file_paths.xml
+          cat << 'EOF_PATHS' > android/app/src/main/res/xml/file_paths.xml
           <?xml version="1.0" encoding="utf-8"?>
           <paths xmlns:android="http://schemas.android.com/apk/res/android">
               <external-path name="external_files" path="." />
               <cache-path name="cache_files" path="." />
               <files-path name="files_path" path="." />
           </paths>
-          EOF
+          EOF_PATHS
 
-          cat << 'EOF' > android/app/src/main/AndroidManifest.xml
+          cat << 'EOF_MANIFEST' > android/app/src/main/AndroidManifest.xml
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-              xmlns:tools="http://schemas.android.com/tools"
-              package="io.github.karamegy.Ton2">
+              xmlns:tools="http://schemas.android.com/tools">
 
               <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -95,7 +165,6 @@ jobs:
               <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
               <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
 
-              <!-- جعل ميزة الواي فاي اختيارية لدعم جميع الأجهزة -->
               <uses-feature android:name="android.hardware.wifi" android:required="false" />
 
               <queries>
@@ -105,25 +174,21 @@ jobs:
                       <action android:name="android.intent.action.VIEW" />
                       <data android:scheme="https" />
                   </intent>
-                  <intent>
-                      <action android:name="android.intent.action.VIEW" />
-                      <data android:scheme="http" />
-                  </intent>
               </queries>
 
               <application
-                  android:allowBackup="true"
+                  android:allowBackup="false"
                   android:icon="@mipmap/ic_launcher"
                   android:label="@string/app_name"
                   android:roundIcon="@mipmap/ic_launcher_round"
                   android:supportsRtl="true"
-                  android:usesCleartextTraffic="true"
+                  android:usesCleartextTraffic="false"
                   android:theme="@style/AppTheme"
                   tools:overrideLibrary="com.getcapacitor.android">
 
                   <activity
                       android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode"
-                      android:name="io.github.karamegy.Ton2.MainActivity"
+                      android:name=".MainActivity"
                       android:label="@string/title_activity_main"
                       android:theme="@style/AppTheme.NoActionBarLaunch"
                       android:launchMode="singleTask"
@@ -145,7 +210,7 @@ jobs:
 
                   <provider
                       android:name="androidx.core.content.FileProvider"
-                      android:authorities="io.github.karamegy.Ton2.fileprovider"
+                      android:authorities="${applicationId}.fileprovider"
                       android:exported="false"
                       android:grantUriPermissions="true">
                       <meta-data
@@ -156,11 +221,11 @@ jobs:
               </application>
 
           </manifest>
-          EOF
+          EOF_MANIFEST
 
-          # 7. حقن ملف strings.xml
+          # 9. حقن ملف strings.xml
           mkdir -p android/app/src/main/res/values/
-          cat << 'EOF' > android/app/src/main/res/values/strings.xml
+          cat << 'EOF_STRINGS' > android/app/src/main/res/values/strings.xml
           <?xml version='1.0' encoding='utf-8'?>
           <resources>
               <string name="app_name">GITI ERP</string>
@@ -171,25 +236,47 @@ jobs:
               <string name="default_web_client_id">753885709520-r09nngge8556ndmg0ampdu266iota0lv.apps.googleusercontent.com</string>
               <string name="file_provider_authority">io.github.karamegy.Ton2.fileprovider</string>
           </resources>
-          EOF
+          EOF_STRINGS
 
-          # 8. إنشاء ملف التوقيع آلياً من الـ Secrets أو النسخ المباشر إن وجد
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > android/app/signing.keystore
-          elif [ -f "signing.keystore" ]; then
-            cp signing.keystore android/app/
+          # 10. استخراج شهادة التوقيع من Secrets فقط والتحقق من البصمة
+          printf '%s' "$KEYSTORE_BASE64" | tr -d ' \r\n' | base64 -d > android/app/signing.keystore
+
+          KEYTOOL_OUT="$(keytool -list -v \
+            -keystore android/app/signing.keystore \
+            -storepass "$KEYSTORE_PASSWORD" \
+            -alias "$KEY_ALIAS")"
+
+          SHA1="$(printf '%s\n' "$KEYTOOL_OUT" | sed -n 's/.*SHA-\?1: *\([0-9A-Fa-f:]*\).*/\1/p' | head -n1 | tr -d ' \r')"
+          SHA256="$(printf '%s\n' "$KEYTOOL_OUT" | sed -n 's/.*SHA-\?256: *\([0-9A-Fa-f:]*\).*/\1/p' | head -n1 | tr -d ' \r')"
+
+          if [ -z "$SHA256" ]; then
+            echo "::error::تعذر التحقق من شهادة التوقيع!"
+            exit 1
           fi
 
-          # 9. إعداد Gradle للتوقيع وضبط إصدار الجافا لـ 21 وتحديد رقم الإصدار الجديد
-          cat << EOF >> android/app/build.gradle
+          if [ -n "$EXPECTED_SHA256" ] && [ "$SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "::error::بصمة الشهادة ($SHA256) لا تطابق البصمة المعتمدة ($EXPECTED_SHA256)!"
+            exit 1
+          fi
+
+          {
+            echo "## GITI ERP — v${VERSION_NAME} (${VERSION_CODE})"
+            echo "- **Package:** \`io.github.karamegy.Ton2\`"
+            echo "- **SHA-1:** \`${SHA1}\`"
+            echo "- **SHA-256:** \`${SHA256}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # 11. إعداد Gradle للتوقيع دون كتابة كلمات المرور صراحةً في الملف
+          cat << 'EOF_GRADLE' >> android/app/build.gradle
 
           android {
+              compileSdk Integer.parseInt(System.getenv('COMPILE_SDK') ?: '36')
               defaultConfig {
                   applicationId "io.github.karamegy.Ton2"
-                  minSdk 24
-                  targetSdk 36
-                  versionCode 80020
-                  versionName "8.0.2.0"
+                  minSdk Integer.parseInt(System.getenv('MIN_SDK') ?: '24')
+                  targetSdk Integer.parseInt(System.getenv('TARGET_SDK') ?: '36')
+                  versionCode Integer.parseInt(System.getenv('VERSION_CODE') ?: '80020')
+                  versionName (System.getenv('VERSION_NAME') ?: '8.0.2.0')
               }
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_21
@@ -198,9 +285,9 @@ jobs:
               signingConfigs {
                   release {
                       storeFile file('signing.keystore')
-                      storePassword '$KEYSTORE_PASSWORD'
-                      keyAlias '$KEY_ALIAS'
-                      keyPassword '$KEY_PASSWORD'
+                      storePassword System.getenv('KEYSTORE_PASSWORD') ?: ''
+                      keyAlias System.getenv('KEY_ALIAS') ?: ''
+                      keyPassword System.getenv('KEY_PASSWORD') ?: ''
                   }
               }
               buildTypes {
@@ -210,23 +297,26 @@ jobs:
                   }
               }
           }
-          EOF
+          EOF_GRADLE
 
-          # 10. المزامنة والبناء
+          # 12. المزامنة والبناء
           npx cap sync android
           cd android
           chmod +x gradlew
-          ./gradlew bundleRelease --no-daemon
-          ./gradlew assembleRelease --no-daemon
+          ./gradlew bundleRelease assembleRelease --no-daemon
 
       - name: Upload AAB Bundle Artifact (Google Play)
         uses: actions/upload-artifact@v4
         with:
-          name: giti-erp-release-bundle
+          name: giti-erp-v${{ env.VERSION_NAME }}-aab
           path: android/app/build/outputs/bundle/release/*.aab
 
       - name: Upload APK Artifact (Direct Install)
         uses: actions/upload-artifact@v4
         with:
-          name: giti-erp-installable-apk
+          name: giti-erp-v${{ env.VERSION_NAME }}-apk
           path: android/app/build/outputs/apk/release/*.apk
+
+      - name: Cleanup sensitive files
+        if: always()
+        run: rm -rf android/app/signing.keystore android/app/google-services.json _tmp_gs.json
