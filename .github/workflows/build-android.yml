@@ -7,8 +7,8 @@ on:
 
 env:
   # ارفع VERSION_CODE إلى 80021 و VERSION_NAME إلى 8.0.2.1 عند رفع التحديث القادم على Google Play
-  VERSION_CODE: '80020'
-  VERSION_NAME: '8.0.2.0'
+  VERSION_CODE: '80021'
+  VERSION_NAME: '8.0.2.1'
   MIN_SDK: '24'
   COMPILE_SDK: '36'
   TARGET_SDK: '36'
